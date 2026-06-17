@@ -8,6 +8,13 @@ import os
 from algorithm import compute_error_model, tesseract, visualize_steps
 import io
 import contextlib
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from visualization import save_trace
+
+import algorithm
 
 _LAST_STEPS: list[dict] = []
 
@@ -72,7 +79,6 @@ def test_tesseract_on_testset(
                             its complement is the Logical Error Rate (LER).
 
     Parameters
-    ----------
     H, p, L        : from compute_error_model(file_dem)
     syndromes      : (S, num_det)   uint8/bool — from the .npz
     obs_true       : (S, num_log)   uint8/bool — ground-truth logical flips
@@ -132,7 +138,8 @@ def test_tesseract_on_testset(
             logical_fail += 1
             print(f"  shot {i:>4}:  ℓ̂ = {l_hat.tolist()},  ℓ_true = {l_true.tolist()}  ← LOGICAL ERROR")
 
-    LER = logical_fail / n
+    RPS = logical_fail / n # error per shot
+    RPR = (1/2)*(1-((1-2*RPS)**(1/3))) #error per round
 
     print()
     print(f"=== Tesseract results over {n} shots ===")
@@ -140,8 +147,8 @@ def test_tesseract_on_testset(
     print(f"  syndrome mismatches  : {syndrome_fail } / {n}    (must be 0)")
     print(f"  strict e == e_true   : {strict_match  } / {n}    (typically low — different valid solutions)")
     print(f"  logical errors       : {logical_fail  } / {n}")
-    print(f"  LER (logical error rate) : {LER:.4%}")
-    return LER
+    print(f"  RPR (round error rate) : {RPR:.4%}")
+    return RPR
 
 if __name__ == "__main__":
     #path = get_testdata_path("bb")
@@ -169,9 +176,85 @@ if __name__ == "__main__":
     print("error_probability shape =", p.shape)
     np.testing.assert_allclose(p, p_vec, atol=1e-8)
 
+    # ------------------------------------------------------------------
+    # Save a separate trace JSON for EVERY shot with a non-empty syndrome.
+    # File naming:  trace/<status>_<n_steps>_<serial>.json
+    #   - status  : 0 = decode succeeded (logical prediction matched truth)
+    #               1 = decode failed    (logical mismatch OR tesseract gave up)
+    #   - n_steps : number of tesseract pops recorded in _LAST_STEPS
+    #   - serial  : 1, 2, 3, ... within the same (status, n_steps) bucket
+    #
+    # Must run BEFORE test_tesseract_on_testset because each tesseract call
+    # clears _LAST_STEPS.
+    # ------------------------------------------------------------------
+    syndrome_weights = syndromes.sum(axis=1)
+    nonzero_idx = np.where(syndrome_weights > 0)[0]
+
+    if len(nonzero_idx) > 0:
+        trace_dir = Path(__file__).resolve().parent.parent / "trace"
+        trace_dir.mkdir(parents=True, exist_ok=True)
+
+        print(f"\n--- Saving traces for {len(nonzero_idx)} non-empty shots "
+              f"→ {trace_dir} ---")
+
+        H_dense = np.asarray(H, dtype=np.uint8)
+        L_dense = np.asarray(L, dtype=np.uint8)
+        n_err   = H_dense.shape[1]
+
+        # serial counter is per-(status, n_steps) bucket
+        serial_by_bucket: dict[tuple[int, int], int] = {}
+        saved   = 0
+        n_succ  = 0
+        n_fail  = 0
+        for k, idx in enumerate(nonzero_idx):
+            idx_i  = int(idx)
+            s_det  = syndromes[idx_i].astype(np.uint8)
+            l_true = obs_true[idx_i].astype(np.uint8)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                e_set = tesseract(H, p, s_det)
+            n_steps = len(algorithm._LAST_STEPS)
+
+            # Determine status: 0 = success, 1 = failure
+            if e_set is None:
+                status = 1   # tesseract gave up
+            else:
+                e_hat = np.zeros(n_err, dtype=np.uint8)
+                for j in e_set:
+                    e_hat[j] = 1
+                l_hat = (L_dense @ e_hat) % 2
+                status = 0 if np.array_equal(l_hat, l_true) else 1
+
+            if status == 0:
+                n_succ += 1
+            else:
+                n_fail += 1
+
+            bucket = (status, n_steps)
+            serial = serial_by_bucket.get(bucket, 0) + 1
+            serial_by_bucket[bucket] = serial
+
+            filename = f"{status}_{n_steps}_{serial}.json"
+            save_trace(algorithm._LAST_STEPS, trace_dir / filename)
+            saved += 1
+
+            # progress report every 50 shots so the log isn't silent
+            if (k + 1) % 50 == 0 or (k + 1) == len(nonzero_idx):
+                print(f"    progress: {k + 1}/{len(nonzero_idx)} shots saved  "
+                      f"(success={n_succ}, failure={n_fail})")
+
+        print(f"--- Done: {saved} trace files written to {trace_dir} "
+              f"(success={n_succ}, failure={n_fail}) ---")
+    else:
+        print("\nNo shot has a non-zero syndrome — skipping trace save.")
+
+    # ------------------------------------------------------------------
+    # Now run the full batch test (this will overwrite _LAST_STEPS many
+    # times, but trace.json is already on disk from above).
+    # ------------------------------------------------------------------
     test_tesseract_on_testset(
         H, p, L,
         syndromes, obs_true, e_true,
-        max_shots=1000,        
-        verbose_first=True,  
+        max_shots=1000,
+        verbose_first=True,
     )

@@ -61,8 +61,29 @@ def compute_error_model(file_dem):
     return parity_matrix, error_probability, logical_variable
 
 
+'''Adjacency precomputation (reusable across syndromes for the same H)'''
+def build_adjacency(parity_matrix):
+    """
+    Build (D, E) adjacency tuples once, so that running Tesseract on many
+    syndromes that share the same H doesn't pay the O(M·N) construction
+    cost on every call. Pass the returned tuple as ``_adjacency`` to
+    ``tesseract`` to bypass the in-function build.
+
+    Returns
+    -------
+    D : list[tuple[int, ...]]  — D[e] = detectors flipped by error e
+    E : list[tuple[int, ...]]  — E[d] = errors that flip detector d
+    """
+    H = np.asarray(parity_matrix, dtype=np.uint8)
+    M, N = H.shape
+    # np.where runs in C and is ~10× faster than the original Python loop
+    D = [tuple(int(d) for d in np.where(H[:, e])[0]) for e in range(N)]
+    E = [tuple(int(e) for e in np.where(H[d, :])[0]) for d in range(M)]
+    return D, E
+
+
 '''A* search algorithm for quantum error correction decoding'''
-def tesseract(parity_matrix, error_probability, syndrome):
+def tesseract(parity_matrix, error_probability, syndrome, _adjacency=None):
     """
     Algorithm 1 of the Tesseract paper — A* search over error subsets to
     find a minimum-weight F whose syndrome equals the observed one.
@@ -72,6 +93,10 @@ def tesseract(parity_matrix, error_probability, syndrome):
     parity_matrix     : (M, N) array_like of 0/1, M = num_detectors + num_logicals
     error_probability : (N,)  array_like of float in (0, 1)
     syndrome          : (M,)  array_like of 0/1   ← the FULL stacked syndrome
+    _adjacency        : (D, E) tuple from ``build_adjacency(H)``.  If given,
+                        skips the per-call O(M·N) adjacency rebuild — huge
+                        speedup when decoding many syndromes against the
+                        same H.
 
     Returns
     -------
@@ -90,11 +115,13 @@ def tesseract(parity_matrix, error_probability, syndrome):
     M, N = H.shape
     error_weights = -np.log(p / (1.0 - p))   # w_e = log((1-p_e)/p_e), > 0 for p<0.5
 
-    # ---------- adjacency tables (build once, use everywhere) ----------
+    # ---------- adjacency tables (reused across shots for the same H) ----------
     # D[e] = detectors flipped by error e
     # E[d] = errors that flip detector d
-    D = [tuple(int(d) for d in range(M) if H[d, e]) for e in range(N)]
-    E = [tuple(int(e) for e in range(N) if H[d, e]) for d in range(M)]
+    if _adjacency is not None:
+        D, E = _adjacency
+    else:
+        D, E = build_adjacency(H)
 
     # initial residual = observed syndrome itself (no errors chosen yet)
     x0 = frozenset(int(d) for d in range(M) if s[d])
@@ -113,11 +140,28 @@ def tesseract(parity_matrix, error_probability, syndrome):
         """x = s XOR syndrome_of(F) — the still-unmatched detectors"""
         return x0.symmetric_difference(syndrome_of(F))
 
-    def get_det_cost(x, J, d):
-        """Algorithm 3 — best per-detector cost contribution"""
+    def get_det_cost(x, d, F, cover, last_added):
+        """
+        Algorithm 3 — best per-detector cost contribution.
+
+        Forbidden rules are checked *inline* per candidate (cheap),
+        replacing the per-node O(N) ``forbidden_*`` set construction
+        in the original code.
+        """
         best = math.inf
         for e in E[d]:
-            if e in J: continue
+            # Inline forbidden-set check — matches the union of
+            # (precedence, at-most-two) but only for e not already in F.
+            if e not in F:
+                if e < last_added:                 # Rule 1 (precedence)
+                    continue
+                blocked = False
+                for dd in D[e]:                    # Rule 2 (at-most-two)
+                    if cover[dd] >= 2:
+                        blocked = True
+                        break
+                if blocked:
+                    continue
             overlap = 0
             for dd in D[e]:
                 if dd in x: overlap += 1
@@ -126,42 +170,17 @@ def tesseract(parity_matrix, error_probability, syndrome):
                 if c < best: best = c
         return best
 
-    def compute_h(F, x, J):
+    def compute_h(x, F, cover, last_added):
         """Algorithm 2 — admissible heuristic: sum of per-detector min-costs"""
         if not x:
             return 0.0
         total = 0.0
         for d in x:
-            c = get_det_cost(x, J, d)
+            c = get_det_cost(x, d, F, cover, last_added)
             if c == math.inf:
                 return math.inf      # residual is unreachable from this node
             total += c
         return total
-
-    def forbidden_precedence(F, path):
-        """Rule 1 — forbid e with index < last_added that's not already in F"""
-        if not path:
-            return frozenset()
-        last = path[-1]
-        return frozenset(e for e in range(N) if e < last and e not in F)
-
-    def forbidden_at_most_two(F):
-        """Rule 2 — forbid e whose any detector is already double-covered by F"""
-        if len(F) < 2:
-            return frozenset()
-        cover = {}
-        for e in F:
-            for d in D[e]:
-                cover[d] = cover.get(d, 0) + 1
-        out = set()
-        for e in range(N):
-            if e in F:
-                continue
-            for d in D[e]:
-                if cover.get(d, 0) >= 2:
-                    out.add(e)
-                    break
-        return frozenset(out)
 
     # ---------- tunables (constants — tweak in source if needed) ----------
     BEAM_WIDTH = 5            # max |x| above min_dets seen so far
@@ -170,7 +189,9 @@ def tesseract(parity_matrix, error_probability, syndrome):
     # ---------- initialise step trace ----------
     _LAST_STEPS.clear()       # publish empty trace for this run
 
-    h0 = compute_h(frozenset(), x0, frozenset())
+    # Root node: empty F, zero cover, no precedence constraint
+    root_cover = np.zeros(M, dtype=np.int32)
+    h0 = compute_h(x0, frozenset(), root_cover, -1)
     if h0 == math.inf and len(x0) > 0:
         print("  [Tesseract] syndrome is unreachable — no decoding possible.")
         return None
@@ -215,15 +236,30 @@ def tesseract(parity_matrix, error_probability, syndrome):
             continue
         visited.add(x)
 
-        # forbidden errors for THIS node
-        J = forbidden_precedence(F, path) | forbidden_at_most_two(F)
+        # Build cover / last_added for THIS node — replaces the O(N) frozenset
+        # constructions from forbidden_precedence / forbidden_at_most_two.
+        # Cost here is O(|F| · avg|D|) which is tiny.
+        cover = np.zeros(M, dtype=np.int32)
+        for e_f in F:
+            for d in D[e_f]:
+                cover[d] += 1
+        last_added = path[-1] if path else -1
 
         # detector to resolve next (paper default: lowest index)
         d_min = min(x)
 
         # expand children
         for e in E[d_min]:
-            if e in F or e in J:
+            if e in F:
+                continue
+            if e < last_added:                     # Rule 1 (precedence), inline
+                continue
+            blocked = False
+            for d in D[e]:                         # Rule 2 (at-most-two), inline
+                if cover[d] >= 2:
+                    blocked = True
+                    break
+            if blocked:
                 continue
 
             F_new = F | {e}
@@ -236,15 +272,17 @@ def tesseract(parity_matrix, error_probability, syndrome):
             if x_new in visited:
                 continue
 
-            # tighter heuristic: use the child's own J for a better estimate
-            path_new = path + [e]
-            J_new = forbidden_precedence(F_new, path_new) | forbidden_at_most_two(F_new)
-            h_new = compute_h(F_new, x_new, J_new)
+            # child's cover = cover + Δ_e   (incremental, O(|D[e]|))
+            cover_new = cover.copy()
+            for d in D[e]:
+                cover_new[d] += 1
+
+            h_new = compute_h(x_new, F_new, cover_new, e)
             if h_new == math.inf:
-                continue                                  # provably unreachable
+                continue                            # provably unreachable
 
             heapq.heappush(pq, (g_new + h_new, -len(x_new), next(tiebreak),
-                                g_new, F_new, path_new))
+                                g_new, F_new, path + [e]))
             num_pushed += 1
             if num_pushed > PQ_LIMIT:
                 print(f"  [Tesseract] PQ budget {PQ_LIMIT} exhausted — returning None.")
@@ -327,10 +365,10 @@ def simple_sample():
                   [0, 1, 1, 0, 1],    
                   [1, 1, 0, 1, 0]], dtype=np.uint8)
     p_vec = np.array([0.1, 0.2, 0.3, 0.2, 0.15], dtype=np.float64)
-    logical_variable = np.array([[1, 0, 0, 1, 0]], dtype=np.uint8)  # L0
+    logical_variable = np.array([[1, 0, 1, 0, 1]], dtype=np.uint8)  # Logical variable
     error_weights = -np.log(p_vec/(1.0 - p_vec))
-    #generate a random error and its syndrome
     N = H.shape[1]
+    #generate a random error and its syndrome
     #error = np.random.rand(N) < p_vec
     error = np.array([1, 1, 1, 1, 1], dtype=np.uint8)  
     syndrome   = (H @ error) % 2          

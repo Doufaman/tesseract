@@ -249,10 +249,10 @@ def print_parity_matrix(
     density = nnz / (n_det * n_err) if n_det * n_err else 0.0
 
     print(f"Parity check matrix H  shape=({n_det}, {n_err})")
-    print(f"  nnz                : {nnz}")
+    print(f"Number of non-zeros  : {nnz}")
     print(f"  density            : {density:.4%}")
-    print(f"  avg dets per error : {nnz / n_err:.2f}" if n_err else "")
-    print(f"  avg errs per det   : {nnz / n_det:.2f}" if n_det else "")
+    print(f"  avg dets per error : {nnz / n_err:.2f}" if n_err else "")#On average, how many detectors does each error activate
+    print(f"  avg errs per det   : {nnz / n_det:.2f}" if n_det else "")#On average, how many errors affect each detector
 
     show_rows = min(n_det, max_rows)
     show_cols = min(n_err, max_cols)

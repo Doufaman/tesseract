@@ -1,0 +1,4 @@
+run_id,timestamp,d,p,logical_basis,beam_width,shots,decode_fails,syn_fails,strict_match,logical_errors,ErrorPerShot,ErrorPerRound,MeanDecodingTimePerRound,mean_steps,p99_steps,runtime_s,notes
+surfacecode_b5,20260617_174242,3,0.001,X,5,10000,0,0,9852,27,0.0027,0.0009016248775655655,0.00010141432999989774,1.3773,3.0,3.0424298999969324,"default Tesseract hyperparams, full grid"
+surfacecode_b5,20260617_174242,5,0.001,X,5,10000,0,0,7184,9,0.0009,0.0001801297401445856,0.0018570410779999657,3.2797,13.0,92.85205389999828,"default Tesseract hyperparams, full grid"
+surfacecode_b5,20260617_174242,7,0.001,X,5,10000,0,0,3853,0,0.0,0.0,0.00977571652142859,10.9544,100.0,684.3001565000013,"default Tesseract hyperparams, full grid"
